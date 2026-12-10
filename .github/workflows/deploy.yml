@@ -1,0 +1,333 @@
+name: wxread
+
+concurrency:
+  group: ${{ github.workflow }} # 使用工作流名称作为并发组的key
+  cancel-in-progress: false   # 避免取消正在写入会话状态的任务
+
+on:
+  schedule:
+    # 每天北京时间 06:07 触发，避开整点调度高峰
+    - cron: '7 22 * * *'
+  workflow_dispatch:  # 手动触发
+    inputs:
+      verify_only:
+        description: "仅检查配置和 Secrets 写权限，不执行阅读任务"
+        type: boolean
+        default: false
+      session_only:
+        description: "只验证登录会话续期与保存，不执行模拟阅读"
+        type: boolean
+        default: false
+      mail_test:
+        description: "只测试邮件，不执行微信读书任务"
+        type: boolean
+        default: false
+
+jobs:
+  delay:
+    name: Random start window
+    runs-on: ubuntu-22.04
+    timeout-minutes: 200
+    outputs:
+      goal_minutes: ${{ steps.pick.outputs.goal_minutes }}
+      planned_at: ${{ steps.pick.outputs.planned_at }}
+    steps:
+    - name: Choose target time and reading goal
+      id: pick
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        GOAL_MIN: ${{ vars.GOAL_MIN_MINUTES || 120 }}
+        GOAL_MAX: ${{ vars.GOAL_MAX_MINUTES || 240 }}
+      run: |
+        python3 - <<'PY'
+        import os, random, time
+        from datetime import datetime, timedelta, timezone
+        tz = timezone(timedelta(hours=8))
+        now = datetime.now(tz)
+        scheduled = os.environ.get("EVENT_NAME") == "schedule"
+        goal_min = max(1, int(os.environ.get("GOAL_MIN") or 120))
+        goal_max = max(goal_min, int(os.environ.get("GOAL_MAX") or 240))
+        goal = random.randint(goal_min, goal_max)
+        start = now.replace(hour=6, minute=0, second=0, microsecond=0)
+        if scheduled:
+            target = start + timedelta(seconds=random.randint(0, 10799))
+            delay = max(0, (target - now).total_seconds())
+        else:
+            target = now
+            delay = 0
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"goal_minutes={goal}\n")
+            f.write(f"planned_at={target:%Y-%m-%d %H:%M:%S}\n")
+        print(f"Target start (UTC+8): {target:%H:%M:%S}; reading goal: {goal} min; wait {delay:.0f}s.", flush=True)
+        if scheduled and now.hour >= 9:
+            print("Scheduled runner started after 09:00; beginning immediately.", flush=True)
+        time.sleep(delay)
+        PY
+
+  deploy:
+    name: Read task
+    needs: delay
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.mail_test }}
+    outputs:
+      started: ${{ steps.started.outputs.time }}
+      goal_minutes: ${{ needs.delay.outputs.goal_minutes }}
+      ended: ${{ steps.ended.outputs.time }}
+      session_status: ${{ steps.reading.outputs.session_status }}
+      session_check: ${{ steps.reading.outputs.session_check }}
+      main_status: ${{ steps.reading.outcome }}
+      failure_stage: ${{ steps.reading.outputs.failure_stage }}
+      error_summary: ${{ steps.reading.outputs.error_summary }}
+      reading_outcome: ${{ steps.reading.outputs.reading_outcome }}
+      done_rounds: ${{ steps.reading.outputs.done_rounds }}
+      added_seconds: ${{ steps.reading.outputs.added_seconds }}
+      book_selection: ${{ steps.reading.outputs.book_selection }}
+      accepted_book_ids: ${{ steps.reading.outputs.accepted_book_ids }}
+      selected_book_id: ${{ steps.reading.outputs.selected_book_id }}
+      storage_status: ${{ steps.persist.outputs.status }}
+    runs-on: ubuntu-22.04
+    # 随机等待已移到 delay job，这里的预算只需覆盖最长 4 小时阅读加准备开销
+    timeout-minutes: 340
+    environment: AutoRead  # 指定环境
+    permissions:
+      contents: read
+
+    steps:
+    - name: Record task start
+      id: started
+      run: echo "time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_OUTPUT"
+
+    - name: Set DNS to Google's DNS
+      run: |
+        echo "nameserver 8.8.8.8" | sudo tee /etc/resolv.conf
+        echo "nameserver 8.8.4.4" | sudo tee -a /etc/resolv.conf
+
+    - name: Checkout repository
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.10'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install certifi==2024.8.30 charset-normalizer==3.4.0 idna==3.10 requests==2.32.3 urllib3==2.2.3
+
+    - name: Verify configuration without exposing credentials
+      if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_only }}
+      env:
+        WXREAD_CURL_BASH: ${{ secrets.WXREAD_CURL_BASH }}
+        WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
+        REPORT_BOOK_ID: ${{ vars.REPORT_BOOK_ID }}
+        REPORT_BOOK_CONTEXTS: ${{ secrets.REPORT_BOOK_CONTEXTS }}
+        DAILY_TARGET_MINUTES: ${{ needs.delay.outputs.goal_minutes }}
+        READ_NUM: ${{ vars.READ_NUM }}
+        PIN_BOOK: ${{ vars.PIN_BOOK }}
+        SMTP_USER: ${{ secrets.SMTP_USER }}
+        SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        SMTP_TO: ${{ secrets.SMTP_TO }}
+      run: |
+        python - <<'PY'
+        from config import validate_config
+        errors, warnings = validate_config()
+        for item in warnings:
+            print("WARN:", item)
+        for item in errors:
+            print("ERROR:", item)
+        if errors:
+            raise SystemExit("Configuration preflight failed.")
+        print("Configuration preflight passed (values hidden).")
+        PY
+
+    - name: Verify repository secret write permission
+      if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_only }}
+      env:
+        GH_TOKEN: ${{ secrets.WXREAD_SECRET_TOKEN }}
+      run: |
+        set -euo pipefail
+        if [ -z "$GH_TOKEN" ]; then
+          echo "WXREAD_SECRET_TOKEN is missing."
+          exit 1
+        fi
+        name="WXREAD_PREFLIGHT_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+        printf 'non-sensitive-test' | gh secret set "$name" --repo "$GITHUB_REPOSITORY"
+        gh secret delete "$name" --repo "$GITHUB_REPOSITORY"
+        echo "Repository Secrets write/delete permissions verified."
+
+    - name: Restore session state
+      if: ${{ github.event_name != 'workflow_dispatch' || !inputs.verify_only }}
+      env:
+        WXREAD_SESSION_STATE: ${{ secrets.WXREAD_SESSION_STATE }}
+        WXREAD_STATE_ENABLED: ${{ secrets.WXREAD_SECRET_TOKEN != '' }}
+      run: |
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        state = os.environ.get("WXREAD_SESSION_STATE", "")
+        if os.environ.get("WXREAD_STATE_ENABLED") == "true" and state and state != "{}":
+            path = Path(os.environ["RUNNER_TEMP"]) / ".wxread-session.json"
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(state)
+            print("Restored encrypted repository secret to temporary session file (values hidden).")
+        else:
+            print("No previous session state available.")
+        PY
+
+    - name: Run main program
+      if: ${{ github.event_name != 'workflow_dispatch' || !inputs.verify_only }}
+      id: reading
+      env:
+        WXREAD_COOKIE_STATE_FILE: ${{ secrets.WXREAD_SECRET_TOKEN != '' && format('{0}/.wxread-session.json', runner.temp) || '' }}
+        WXREAD_CURL_BASH: ${{ secrets.WXREAD_CURL_BASH }}
+        PUSH_METHOD: ${{ secrets.PUSH_METHOD }}
+        PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
+        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        SERVERCHAN_SPT:  ${{ secrets.SERVERCHAN_SPT }}
+        READ_NUM: ${{ vars.READ_NUM }}  # 使用 Repository Variables
+        WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
+        DAILY_TARGET_MINUTES: ${{ needs.delay.outputs.goal_minutes }}
+        PIN_BOOK: ${{ vars.PIN_BOOK }}
+        REPORT_BOOK_ID: ${{ vars.REPORT_BOOK_ID }}
+        REPORT_BOOK_CONTEXTS: ${{ secrets.REPORT_BOOK_CONTEXTS }}
+        SMTP_USER: ${{ secrets.SMTP_USER }}
+        SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        SMTP_TO: ${{ secrets.SMTP_TO }}
+        SMTP_HOST: ${{ vars.SMTP_HOST }}
+        SMTP_PORT: ${{ vars.SMTP_PORT }}
+        SESSION_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.session_only }}
+      run: |
+        if [ "$SESSION_ONLY" = "true" ]; then
+          echo "Running in session-only mode: no reading requests will be sent."
+          python main.py --check-session
+        else
+          python main.py
+        fi
+
+    - name: Persist session state in GitHub Secrets
+      id: persist
+      if: ${{ !cancelled() && (steps.reading.outcome == 'success' || steps.reading.outcome == 'failure') }}
+      env:
+        GH_TOKEN: ${{ secrets.WXREAD_SECRET_TOKEN }}
+        WXREAD_SESSION_STATE: ${{ secrets.WXREAD_SESSION_STATE }}
+      run: |
+        set -uo pipefail
+        if [ -z "$GH_TOKEN" ]; then
+          echo "status=skipped" >> "$GITHUB_OUTPUT"
+          echo "Persistent session storage is not configured."
+          exit 0
+        fi
+        file="$RUNNER_TEMP/.wxread-session.json"
+        saved="skipped"
+        if [ -f "$file" ]; then
+          if gh secret set WXREAD_SESSION_STATE --repo "$GITHUB_REPOSITORY" < "$file"; then
+            saved="success"
+            echo "Session state saved to repository Secrets (values hidden)."
+          else
+            saved="failure"
+            echo "Failed to save session state to repository Secrets."
+          fi
+        elif [ -n "$WXREAD_SESSION_STATE" ] && [ "$WXREAD_SESSION_STATE" != "{}" ]; then
+          if printf '{}' | gh secret set WXREAD_SESSION_STATE --repo "$GITHUB_REPOSITORY"; then
+            saved="success"
+            echo "Cleared invalidated session state in repository Secrets."
+          else
+            saved="failure"
+          fi
+        fi
+        echo "status=$saved" >> "$GITHUB_OUTPUT"
+        if [ "$saved" = "failure" ]; then
+          exit 1
+        fi
+
+    - name: Record task end
+      if: ${{ always() }}
+      id: ended
+      run: echo "time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_OUTPUT"
+
+  notify:
+    name: Send outcome email
+    needs: [deploy, keepalive-job]
+    if: ${{ always() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install notification dependencies
+        run: python3 -m pip install --quiet requests==2.32.3
+      - name: Query official reading statistics (read only)
+        id: report
+        continue-on-error: true
+        env:
+          WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
+          REPORT_BOOK_ID: ${{ vars.REPORT_BOOK_ID }}
+          SELECTED_BOOK_ID: ${{ needs.deploy.outputs.selected_book_id }}
+          LIST_BOOKS: ${{ github.event_name == 'workflow_dispatch' && inputs.mail_test }}
+          REPORT_PATH: ${{ runner.temp }}/reading-report.json
+        run: |
+          python3 reading_report.py
+          python3 - <<'PY'
+          import os, json
+          with open(os.environ['REPORT_PATH'], encoding='utf-8') as f:
+              lines = json.load(f)
+          if os.environ.get('LIST_BOOKS') == 'true':
+              ok = any(line.startswith('书架电子书 ID') for line in lines)
+          else:
+              ok = any(line.startswith('今日账号累计阅读/收听时长（官方）：') for line in lines) and any(line.startswith('本次统计书籍 ID：') for line in lines) and any(line.startswith('最后阅读进度（官方）：') for line in lines)
+          print('Official read-only report: ' + ('verified' if ok else 'incomplete (see private email)'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('verified=' + str(ok).lower() + '\n')
+          PY
+      - name: Send email notification
+        if: ${{ always() }}
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          SMTP_HOST: ${{ vars.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+          PUSH_METHOD: ${{ secrets.PUSH_METHOD }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SERVERCHAN_SPT: ${{ secrets.SERVERCHAN_SPT }}
+          RUN_STATUS: ${{ (github.event_name == 'workflow_dispatch' && inputs.mail_test && 'success') || (needs.keepalive-job.result == 'failure' && 'failure' || needs.deploy.result) }}
+          MAIN_STATUS: ${{ needs.deploy.outputs.main_status || needs.deploy.result }}
+          REPORT_STATUS: ${{ steps.report.outcome == 'failure' && 'failure' || steps.report.outputs.verified == 'true' && 'complete' || steps.report.outcome == 'skipped' && 'skipped' || 'partial' }}
+          KEEPALIVE_STATUS: ${{ needs.keepalive-job.result }}
+          ACCEPTED_BOOK_IDS: ${{ needs.deploy.outputs.accepted_book_ids }}
+          SELECTED_BOOK_ID: ${{ needs.deploy.outputs.selected_book_id }}
+          BOOK_SELECTION: ${{ needs.deploy.outputs.book_selection }}
+          SESSION_STATUS: ${{ needs.deploy.outputs.session_status }}
+          STORAGE_STATUS: ${{ needs.deploy.outputs.storage_status }}
+          FAILURE_STAGE: ${{ needs.deploy.outputs.failure_stage }}
+          ERROR_SUMMARY: ${{ needs.deploy.outputs.error_summary }}
+          READING_OUTCOME: ${{ needs.deploy.outputs.reading_outcome }}
+          DONE_ROUNDS: ${{ needs.deploy.outputs.done_rounds }}
+          ADDED_SECONDS: ${{ needs.deploy.outputs.added_seconds }}
+          RUN_STARTED: ${{ needs.deploy.outputs.started }}
+          RUN_ENDED: ${{ needs.deploy.outputs.ended }}
+          READING_GOAL_MIN: ${{ needs.deploy.outputs.goal_minutes }}
+          REPORT_PATH: ${{ runner.temp }}/reading-report.json
+          RUN_MODE: ${{ github.event_name == 'workflow_dispatch' && (inputs.mail_test && 'mail' || inputs.verify_only && 'verify' || inputs.session_only && 'session' || 'normal') || 'normal' }}
+        run: python3 email_notify.py
+
+  keepalive-job:
+    name: Keepalive Workflow
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (!inputs.verify_only && !inputs.session_only && !inputs.mail_test)) }}
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - uses: liskin/gh-workflow-keepalive@v1.2.1

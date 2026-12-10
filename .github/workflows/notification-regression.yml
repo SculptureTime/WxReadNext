@@ -1,0 +1,48 @@
+name: Notification regression
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Install dependencies
+        run: python -m pip install --quiet requests==2.32.3
+      - name: Compile every module
+        run: python -m py_compile *.py
+      - name: Run all offline tests
+        run: python -m unittest discover -s tests -v
+      - name: Verify workflow wiring
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          yml = Path('.github/workflows/deploy.yml').read_text(encoding='utf-8')
+          required = [
+              'needs: delay',
+              'timeout-minutes: 340',
+              'DAILY_TARGET_MINUTES: ${{ needs.delay.outputs.goal_minutes }}',
+              'python main.py --check-session',
+              'FAILURE_STAGE:',
+              'READING_OUTCOME:',
+              'REPORT_STATUS:',
+              'ACCEPTED_BOOK_IDS:',
+              'SELECTED_BOOK_ID:',
+              'REPORT_BOOK_CONTEXTS:',
+          ]
+          missing = [item for item in required if item not in yml]
+          if missing:
+              raise SystemExit('deploy.yml missing: ' + ', '.join(missing))
+          status = next(x for x in yml.splitlines() if x.strip().startswith('RUN_STATUS:'))
+          assert 'steps.report' not in status
+          assert 'needs.deploy.result' in status
+          print('Workflow wiring checks passed.')
+          PY

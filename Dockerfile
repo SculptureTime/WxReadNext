@@ -1,0 +1,24 @@
+FROM python:3.10-slim
+
+# 设置工作目录
+WORKDIR /app
+
+# 设置时区为中国时区
+ENV TZ=Asia/Shanghai
+RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
+
+ENV PATH="/usr/local/bin:${PATH}"
+
+# 复制项目文件（模块之间互相依赖，全部拷贝避免运行期 ImportError）
+COPY *.py ./
+
+# 安装 Python 依赖
+RUN python -m pip install --no-cache-dir \
+    'requests>=2.32.3' \
+    'urllib3>=2.2.3' \
+    'APScheduler>=3.10,<4'
+
+# 定时任务由 scheduler.py 负责，无需安装系统 cron
+
+# 启动命令
+CMD ["python", "scheduler.py"]
