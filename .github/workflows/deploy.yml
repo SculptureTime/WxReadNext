@@ -5,9 +5,6 @@ concurrency:
   cancel-in-progress: false   # 避免取消正在写入会话状态的任务
 
 on:
-  schedule:
-    # 每天北京时间 06:07 触发，避开整点调度高峰
-    - cron: '7 22 * * *'
   workflow_dispatch:  # 手动触发
     inputs:
       verify_only:
