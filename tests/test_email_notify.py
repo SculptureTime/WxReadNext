@@ -58,12 +58,36 @@ class EmailNotificationTest(unittest.TestCase):
         self.assertIn("以下统计书籍不代表主程序处理的书籍", body)
         self.assertIn("本次统计书籍 ID：123", body)
 
+    def test_summary_deduplicates_matching_book_and_qualifies_statistics(self):
+        _, body = compose("success", "", "success", "normal",
+                          "example/wxread", "123", "main",
+                          main_status="success", accepted_books=["web-a"],
+                          selected_book_id="23245351", reading_outcome="reached",
+                          stats=["指定统计书籍：示例", "本次统计书籍 ID：23245351",
+                                 "本次主程序选择的官方 bookId：23245351",
+                                 "最后阅读进度（官方）：0%"])
+        self.assertEqual(body.count("23245351"), 1)
+        self.assertIn("主程序与统计查询一致", body)
+        self.assertIn("未单独验证续期状态", body)
+        self.assertIn("官方账号统计窗口增量达到目标", body)
+        self.assertIn("最后阅读进度（官方）：0%", body)
+        self.assertNotIn("平台已确认本次任务达标", body)
+
+    def test_different_report_book_is_preserved(self):
+        _, body = compose("success", "", "success", "normal",
+                          "example/wxread", "123", "main",
+                          selected_book_id="111", stats=["本次统计书籍 ID：222"])
+        self.assertIn("本次官方 bookId：111（主程序选择）", body)
+        self.assertIn("本次统计书籍 ID：222", body)
+        self.assertNotIn("主程序与统计查询一致", body)
+        self.assertIn("Cookie：未单独验证", body)
+
     def test_login_rejection(self):
         subject, body = self.compose("failure", "login_rejected", "success")
         self.assertIn("请检查项目凭证", subject)
         for part in ("https://weread.qq.com/", "Copy as cURL (bash)", "WXREAD_CURL_BASH",
                      "https://github.com/example/wxread/settings/secrets/actions",
-                     "session_only", "下一次计划时间"):
+                     "session_only", "当前调度配置"):
             self.assertIn(part, body)
 
     def test_read_rejection_does_not_require_rescan(self):

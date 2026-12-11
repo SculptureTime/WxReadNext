@@ -10,9 +10,9 @@ from zoneinfo import ZoneInfo
 
 # 主程序结果状态，与脚本是否正常退出分开表述
 OUTCOMES = {
-    "reached": "平台已确认本次任务达标",
-    "partial": "平台确认本次任务未达标，可再次运行补足",
-    "unverified": "未取得官方统计，时长未经平台确认",
+    "reached": "官方账号统计窗口增量达到目标（非任务独立归因）",
+    "partial": "官方账号统计窗口增量未达到目标",
+    "unverified": "未取得足够的官方统计，无法判断窗口增量",
     "already_reached": "运行前今日已达标，本次未阅读",
     "fixed_rounds": "按固定次数执行，未设目标时长",
 }
@@ -55,6 +55,9 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
     statuses = {"success": "成功", "failure": "失败", "cancelled": "取消", "skipped": "未执行"}
     storages = {"success": "成功", "failure": "失败", "skipped": "未配置，已跳过", "cancelled": "未完成"}
     selections = SELECTIONS
+    session_label = sessions.get(session, "未单独验证")
+    if not session and accepted_books and (main_status or status) == "success":
+        session_label = "本次请求获成功响应；未单独验证续期状态"
     body = [
         f"结果：{title}",
         f"时间（北京时间）：{now:%Y-%m-%d %H:%M:%S}",
@@ -65,7 +68,7 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
         f"主任务状态：{statuses.get(main_status or status, '未知')}",
         f"统计查询状态：{ {'complete': '完整', 'partial': '部分数据缺失，不影响主任务结果', 'failure': '查询失败，不影响主任务结果', 'skipped': '未执行'}.get(report_status, '未确认')}",
         f"Keepalive：{statuses.get(keepalive_status, '未确认')}",
-        f"Cookie：{sessions.get(session, '未验证')}",
+        f"Cookie：{session_label}",
         f"凭证保存步骤：{storages.get(storage, statuses.get(storage, '未确认'))}",
         f"运行分支：{ref}",
         f"运行日志：{run_url}",
@@ -79,7 +82,7 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
     if done_rounds:
         body.append(f"本次完成次数：{done_rounds}")
     if added_seconds:
-        body.append(f"本次任务窗口内账号累计增加：{added_seconds}")
+        body.append(f"任务窗口内账号累计增加（官方）：{added_seconds}")
     if started and ended:
         try:
             elapsed = max(0, int((datetime.fromisoformat(ended) - datetime.fromisoformat(started)).total_seconds()))
@@ -88,22 +91,27 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
             pass
     if goal_minutes is not None:
         body.append(f"本次任务目标阅读时长：{goal_minutes // 60}小时{goal_minutes % 60}分钟（按该目标执行，不扣减今日已读）")
+    stats = list(stats or ["阅读统计：未查询"])
+    if selected_book_id:
+        selected_line = f"本次主程序选择的官方 bookId：{selected_book_id}"
+        stats = [line for line in stats if line.strip() != selected_line]
+        same_report_book = f"本次统计书籍 ID：{selected_book_id}" in stats
+        if same_report_book:
+            stats = [line for line in stats if line != f"本次统计书籍 ID：{selected_book_id}"]
+        body.append(f"本次官方 bookId：{selected_book_id}" + ("（主程序与统计查询一致）" if same_report_book else "（主程序选择）"))
     if accepted_books:
         body.append("主程序已获成功响应的网页端书籍标识：" + ", ".join(accepted_books))
-        if selected_book_id:
-            body.append(f"本次主程序选择的官方 bookId：{selected_book_id}；统计查询使用同一本书。")
-        else:
+        if not selected_book_id:
             body.append("网页端标识与官方统计 bookId 不是同一格式；以下统计书籍不代表主程序处理的书籍。")
     else:
         body.append("主程序书籍标识：未记录成功响应")
     if book_selection:
         body.append(f"书籍选择方式：{selections.get(book_selection, book_selection)}")
-    body.extend(stats or ["阅读统计：未查询"])
+    body.extend(stats)
     if report_status in ("partial", "failure"):
         body.append("部分官方统计未取得，未知不等于零，也不代表主任务失败。")
-    body.append("本次独立阅读时长：官方接口未提供按任务归因的统计，无法确认（窗口增量仅供参照）。")
-    if status == "success" and mode in ("normal", "reminder"):
-        body.append("任务执行成功不等于阅读时长已由平台确认，请以官方统计为准。")
+    if mode in ("normal", "reminder"):
+        body.append("统计说明：官方接口未提供任务独立阅读时长，无法确认；账号窗口增量仅供参照。")
     if session == "read_rejected":
         body += ["", "阅读接口已拒绝请求，程序已停止；请先查看失败原因中的只读会话诊断。浏览器正常时无需立即重新扫码。"]
     elif login_rejected or (status != "success" and session == "unconfirmed"):
@@ -115,8 +123,8 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
             "3. 找到 https://weread.qq.com/web/book/read ，右键 Copy → Copy as cURL (bash)。",
             f"4. 打开 {base}/settings/secrets/actions ，编辑 WXREAD_CURL_BASH，粘贴完整 cURL 并保存。",
             "   不要发送 cURL、Cookie 或令牌给任何人。不要修改 WXREAD_SECRET_TOKEN；WXREAD_SESSION_STATE 由程序维护。",
-            f"5. 打开 {base}/actions ，选择 wxread → Run workflow，选择 {ref}，不勾选 verify_only，勾选 session_only，再运行一次会话检查。",
-            "6. 确认续期和保存成功后，默认分支已启用的定时阅读提醒及登录检查会在下一次计划时间继续执行；无需手动删除旧状态。定时任务以仓库当前默认分支为准。",
+            f"5. 打开 {base}/actions ，选择 01 - wxread_plus → Run workflow，选择 {ref}，不勾选 verify_only，勾选 session_only，再运行一次会话检查。",
+            "6. 确认会话检查和保存结果后，再按仓库当前调度配置运行；无需手动删除旧状态。",
         ]
     elif status != "success":
         body += ["", "请先打开运行日志确认失败步骤。网络异常或 Secrets 写入失败不代表微信登录失效。",
