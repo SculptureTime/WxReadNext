@@ -60,10 +60,14 @@ SYNCKEY_REPAIR_LIMIT = 3
 SYNCKEY_REPAIR_DELAY = 5
 AUTH_ERROR_CODES = {-2012, -2013}
 COOKIE_RENEW_INTERVAL_SECONDS = 45 * 60
+SESSION_PROBE_INTERVAL_SECONDS = 10 * 60
+SESSION_TEST_MAX_MINUTES = 240
 SESSION_PROBE_URL = "https://weread.qq.com/api/user/notebook"
 # Run-local HMAC key: fingerprints can be compared within a run only.
 DIAG_KEY = os.urandom(32)
-DIAG = {"cookie_updates": set(), "changed_cookies": set(), "sent_key": "unknown", "renewed": 0}
+DIAG = {"cookie_updates": set(), "changed_cookies": set(), "sent_key": "unknown",
+        "renewed": 0, "renewal_attempts": 0, "key_rotated": 0,
+        "expiry_extended": 0, "expiry_only": 0}
 # 每轮阅读预计计入 30 秒；每 5 轮校准一次；次数上限由 MAX_READ_NUM 控制
 SECONDS_PER_ROUND = 30
 CHECK_EVERY = 5
@@ -203,6 +207,7 @@ def stop_read_rejected(http_status, error_code=None):
                f"请求轮次={DIAG.get('round', 0)}；运行={int(time.monotonic() - DIAG.get('started', time.monotonic()))}秒；续期成功次数={DIAG['renewed']}；"
                f"普通接口变更Cookie={','.join(sorted(DIAG['changed_cookies'])) or '无'}；"
                f"内存/发送密钥指纹={expected}/{sent}。")
+    summary += "；" + renewal_summary()
     logging.warning("会话诊断：%s；%s", summary, cookie_snapshot())
     if result == "rejected":
         report_session_status("login_rejected")
@@ -212,9 +217,29 @@ def stop_read_rejected(http_status, error_code=None):
     raise report_failure("阅读接口登录校验", summary)
 
 
+def advance_deadline(deadline, now, interval):
+    """Keep a monotonic cadence; skip missed slots instead of accumulating drift."""
+    if now < deadline:
+        return deadline
+    return deadline + (int((now - deadline) // interval) + 1) * interval
+
+
+def reset_session_diagnostics():
+    DIAG.update(cookie_updates=set(), changed_cookies=set(), sent_key="unknown",
+                renewed=0, renewal_attempts=0, key_rotated=0, expiry_extended=0,
+                expiry_only=0, started=time.monotonic(), round=0)
+
+
+def renewal_summary():
+    return (f"续期请求={DIAG['renewal_attempts']}；接受响应={DIAG['renewed']}；"
+            f"密钥轮换={DIAG['key_rotated']}；有效期延长={DIAG['expiry_extended']}；"
+            f"仅有效期延长={DIAG['expiry_only']}。")
+
+
 def renew_session():
     """Accept normal server-issued cookie updates; never bypass login rejection."""
     for cookie_data in COOKIE_DATA_VARIANTS:
+        DIAG["renewal_attempts"] += 1
         try:
             response = requests.post(
                 RENEW_URL,
@@ -237,9 +262,21 @@ def renew_session():
                 if str(err_code) in {str(code) for code in AUTH_ERROR_CODES}:
                     logging.warning("续期接口返回登录失效，停止任务。")
                     stop_login_expired()
-            before = cookie_fingerprint(cookies.get('wr_skey'))
+            before_value = cookies.get('wr_skey')
+            before_expiry = COOKIE_STATE.expiries.get('wr_skey')
+            before = cookie_fingerprint(before_value)
             if COOKIE_STATE.accept_renewal(response):
                 DIAG['renewed'] += 1
+                rotated = before_value != cookies.get('wr_skey')
+                after_expiry = COOKIE_STATE.expiries.get('wr_skey')
+                extended = (before_expiry is not None and after_expiry is not None
+                            and after_expiry > before_expiry)
+                DIAG['key_rotated'] += int(rotated)
+                DIAG['expiry_extended'] += int(extended)
+                DIAG['expiry_only'] += int(extended and not rotated)
+                logging.info("续期分类：密钥轮换=%s；有效期延长=%s；%s",
+                             rotated, extended if before_expiry is not None and after_expiry is not None
+                             else "未知", renewal_summary())
                 logging.info("会话诊断：续期前指纹=%s；续期后 %s；本地保存=%s", before, cookie_snapshot(), COOKIE_STATE.saved)
                 report_session_status('renewed')
                 return True
@@ -468,7 +505,7 @@ def main():
     refresh_print = setup_logging()
 
     COOKIE_STATE.load()
-    DIAG.update(cookie_updates=set(), changed_cookies=set(), sent_key="unknown", renewed=0, started=time.monotonic(), round=0)
+    reset_session_diagnostics()
     logging.info("会话诊断：启动 %s", cookie_snapshot())
 
     # renewal 失败不等于当前阅读会话已失效；启动时刷新失败也继续尝试阅读。
@@ -525,9 +562,11 @@ def main():
     while index <= planned_rounds:
         # 使用单调时钟；续期与主请求串行，避免并发修改 Cookie。
         if time.monotonic() >= next_cookie_renewal:
-            logging.info("运行中定时续期：距离上次续期尝试已满 45 分钟。")
+            logging.info("运行中定时续期：已到达计划检查时间。")
             refresh_cookie(strict=True)
-            next_cookie_renewal = time.monotonic() + COOKIE_RENEW_INTERVAL_SECONDS
+            next_cookie_renewal = advance_deadline(
+                next_cookie_renewal, time.monotonic(), COOKIE_RENEW_INTERVAL_SECONDS
+            )
 
         if not PIN_BOOK and not selected_id:
             payload['b'] = random.choice(book)
@@ -653,9 +692,52 @@ def main():
         logging.info("未配置推送渠道，跳过推送。")
 
 
+def observe_session_for(minutes):
+    """Observe normal login state for a fixed elapsed duration, never report reading."""
+    start = time.monotonic()
+    end = start + minutes * 60
+    next_probe = start
+    next_renewal = start + COOKIE_RENEW_INTERVAL_SECONDS
+    last_renewal = start
+    while True:
+        now = time.monotonic()
+        if now >= next_probe or now >= end:
+            result, detail = probe_readonly_session()
+            logging.info("会话观察：已运行 %.1f 分钟，状态=%s（%s）；%s",
+                         (time.monotonic() - start) / 60, result, detail, renewal_summary())
+            if result == "rejected":
+                stop_login_expired()
+            if result != "accepted":
+                report_session_status("unconfirmed")
+                raise report_failure("只读会话观察", "只读接口未能确认登录状态，结束观察。")
+            if time.monotonic() >= end:
+                break
+            next_probe = advance_deadline(next_probe, time.monotonic(), SESSION_PROBE_INTERVAL_SECONDS)
+        now = time.monotonic()
+        expiry = COOKIE_STATE.expiries.get("wr_skey")
+        # Respect expiry metadata in the read-only diagnostic; rate-limit refresh attempts.
+        near_expiry = (expiry is not None and expiry - time.time() <= 300
+                       and now - last_renewal >= SESSION_PROBE_INTERVAL_SECONDS)
+        if now >= next_renewal or near_expiry:
+            refresh_cookie(strict=True)
+            last_renewal = time.monotonic()
+            next_renewal = advance_deadline(next_renewal, last_renewal, COOKIE_RENEW_INTERVAL_SECONDS)
+        wait = min(end, next_probe, next_renewal) - time.monotonic()
+        if wait > 0:
+            time.sleep(min(wait, 60))
+    logging.info("固定时长只读会话观察完成：%d 分钟；%s", minutes, renewal_summary())
+
+
 def check_session():
     """Test session renewal and persistence without reporting reading activity."""
     setup_logging()
+    reset_session_diagnostics()
+    try:
+        minutes = int(os.getenv("SESSION_TEST_MINUTES") or "0")
+    except ValueError:
+        raise SystemExit("SESSION_TEST_MINUTES 必须为整数。") from None
+    if not 0 <= minutes <= SESSION_TEST_MAX_MINUTES:
+        raise SystemExit("SESSION_TEST_MINUTES 必须在 0 至 240 之间。")
     if not COOKIE_STATE.path:
         raise SystemExit("未配置持久化路径，无法测试会话保存。")
     if not cookies.get("wr_skey") or not cookies.get("wr_vid"):
@@ -672,8 +754,15 @@ def check_session():
     reloaded = dict(initial)
     if not CookieState(COOKIE_STATE.path, reloaded).load() or reloaded != cookies:
         raise SystemExit("本地状态回读校验失败。")
-    write_output("session_check", "ok")
     logging.info("服务端续期及本地状态回读校验通过（不输出凭证）。")
+    if minutes:
+        logging.info("开始固定时长只读会话观察：%d 分钟，不读取或上报阅读时长。", minutes)
+        observe_session_for(minutes)
+        reloaded = dict(initial)
+        if not COOKIE_STATE.saved or not CookieState(COOKIE_STATE.path, reloaded).load() or reloaded != cookies:
+            raise report_failure("会话保存", "观察结束时会话状态回读失败。")
+    write_output("session_check", "ok")
+    logging.info("会话验证完成；%s", renewal_summary())
 
 
 def entrypoint():

@@ -15,6 +15,10 @@ on:
         description: "只验证登录会话续期与保存，不执行模拟阅读"
         type: boolean
         default: false
+      session_test_minutes:
+        description: "仅 session_only 生效：固定只读会话观察分钟数（0=快速测试，最大240）"
+        type: number
+        default: 0
       mail_test:
         description: "只测试邮件，不执行微信读书任务"
         type: boolean
@@ -198,6 +202,7 @@ jobs:
         SMTP_HOST: ${{ vars.SMTP_HOST }}
         SMTP_PORT: ${{ vars.SMTP_PORT }}
         SESSION_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.session_only }}
+        SESSION_TEST_MINUTES: ${{ inputs.session_test_minutes || 0 }}
       run: |
         if [ "$SESSION_ONLY" = "true" ]; then
           echo "Running in session-only mode: no reading requests will be sent."

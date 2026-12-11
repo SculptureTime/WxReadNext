@@ -204,6 +204,40 @@ class MainFlowTest(unittest.TestCase):
             main.main()
         self.assertEqual(self.outputs().get("done_rounds"), "1")
 
+    def test_renewal_deadline_does_not_drift(self):
+        main = self.load_main()
+        self.assertEqual(main.advance_deadline(2700, 2724, 2700), 5400)
+        self.assertEqual(main.advance_deadline(2700, 8101, 2700), 10800)
+        self.assertEqual(main.advance_deadline(2700, 1000, 2700), 2700)
+
+    def test_fixed_session_observation_ignores_reading_total(self):
+        main = self.load_main(DAILY_TARGET_MINUTES="120")
+        clock = [0]
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(main.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(main.time, "sleep", side_effect=sleep), \
+                patch.object(main, "probe_readonly_session", return_value=("accepted", "ok")) as probe, \
+                patch.object(main, "refresh_cookie", return_value=True) as refresh, \
+                patch.object(main, "read_once") as read, \
+                patch.object(main, "get_today_read_seconds") as total:
+            main.observe_session_for(120)
+        self.assertEqual(clock[0], 7200)
+        self.assertEqual(probe.call_count, 13)
+        self.assertEqual(refresh.call_count, 2)
+        read.assert_not_called()
+        total.assert_not_called()
+
+    def test_fixed_session_observation_stops_on_rejection(self):
+        main = self.load_main()
+        with patch.object(main, "probe_readonly_session", return_value=("rejected", "401")), \
+                patch.object(main, "refresh_cookie") as refresh, \
+                patch.object(main, "read_once") as read:
+            with self.assertRaises(RuntimeError):
+                main.observe_session_for(120)
+        refresh.assert_not_called()
+        read.assert_not_called()
+
     def test_session_check_requires_credentials(self):
         main = self.load_main(WXREAD_CURL_BASH="")
         with self.assertRaises(SystemExit):
