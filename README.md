@@ -78,3 +78,14 @@ python -m unittest discover -s tests -v
 - 公开仓库的 Actions 日志对外可见，请避免输出凭证及个人敏感信息。
 - 会话检查成功不等于阅读时长已经获得平台确认。
 
+## 致谢与来源
+
+本项目基于 [findmover/wxread](https://github.com/findmover/wxread) 改造，感谢原作者及贡献者。wxread_plus 为独立维护的衍生项目，并非原作者或微信读书官方发布。
+
+## 许可证
+
+原项目目前未声明明确的开源许可证。本仓库不擅自为继承的代码授予新的许可证；相关权利仍归原权利人所有。获得原作者授权并确认许可范围后，再补充正式许可证。
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=SculptureTime/wxread_plus&type=Date)](https://star-history.com/#SculptureTime/wxread_plus&Date)
