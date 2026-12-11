@@ -1,4 +1,4 @@
-# wxread_plus
+# WxReadNext
 
 微信读书个人会话检查、阅读数据统计与通知工具，同时包含历史版本继承的自动阅读模块。
 
@@ -19,7 +19,7 @@
 
 | 工作流 | 用途 |
 | --- | --- |
-| 01 - wxread_plus | 主任务及会话、邮件、配置检查 |
+| 01 - WxReadNext | 主任务及会话、邮件、配置检查 |
 | Notification regression | 离线单元测试与配置检查 |
 | Build and Push Docker Image | 构建并发布 Docker 镜像 |
 | Star History | 每日更新星标统计图 |
@@ -58,7 +58,9 @@
 
 ## Docker
 
-镜像：`ghcr.io/sculpturetime/wxread_plus:latest`。
+镜像：`ghcr.io/sculpturetime/wxreadnext:latest`。
+
+更名后需先成功运行 Docker 构建工作流，才能使用新镜像地址。
 
 仓库提供 `Dockerfile` 和 `docker-compose.yml`，支持 Linux amd64 / arm64。部署前请审查配置及默认启动行为，不要把真实凭证提交到仓库。
 
@@ -81,7 +83,7 @@ python -m unittest discover -s tests -v
 
 ## 致谢与来源
 
-本项目基于 [findmover/wxread](https://github.com/findmover/wxread) 改造，感谢原作者及贡献者。wxread_plus 为独立维护的衍生项目，并非原作者或微信读书官方发布。
+本项目基于 [findmover/wxread](https://github.com/findmover/wxread) 改造，感谢原作者及贡献者。WxReadNext 为独立维护的衍生项目，并非原作者或微信读书官方发布。
 
 ## 许可证
 

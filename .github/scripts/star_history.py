@@ -36,7 +36,7 @@ def render(dark):
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="780" height="334" viewBox="0 0 780 334" role="img" aria-label="Repository star history, {count} stars">
 <defs><linearGradient id="area" x1="0" y1="0" x2="0" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="{accent}" stop-opacity=".28"/><stop offset="1" stop-color="{accent}" stop-opacity=".015"/></linearGradient></defs>
 <rect x=".5" y=".5" width="779" height="333" rx="16" fill="{bg}" stroke="{grid}"/>
-<g font-family="system-ui,-apple-system,Segoe UI,sans-serif"><text x="24" y="33" font-size="15" font-weight="600" fill="{fg}">Repository growth</text><text x="24" y="55" font-size="12" fill="{muted}">wxread_plus · daily star snapshots</text>
+<g font-family="system-ui,-apple-system,Segoe UI,sans-serif"><text x="24" y="33" font-size="15" font-weight="600" fill="{fg}">Repository growth</text><text x="24" y="55" font-size="12" fill="{muted}">WxReadNext · daily star snapshots</text>
 <text x="746" y="44" text-anchor="end" font-size="30" font-weight="650" fill="{fg}">{count} <tspan fill="{accent}">★</tspan></text>
 {ticks}<path d="{area}" fill="url(#area)"/><path d="{line}" fill="none" stroke="{accent}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="{x:.2f}" cy="{y:.2f}" r="4" fill="{accent}" stroke="{bg}" stroke-width="2"/>{labels}
 <text x="746" y="321" text-anchor="end" font-size="10" fill="{muted}">Daily observations · UTC</text></g></svg>'''

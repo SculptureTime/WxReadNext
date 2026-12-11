@@ -123,7 +123,7 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
             "3. 找到 https://weread.qq.com/web/book/read ，右键 Copy → Copy as cURL (bash)。",
             f"4. 打开 {base}/settings/secrets/actions ，编辑 WXREAD_CURL_BASH，粘贴完整 cURL 并保存。",
             "   不要发送 cURL、Cookie 或令牌给任何人。不要修改 WXREAD_SECRET_TOKEN；WXREAD_SESSION_STATE 由程序维护。",
-            f"5. 打开 {base}/actions ，选择 01 - wxread_plus → Run workflow，选择 {ref}，不勾选 verify_only，勾选 session_only，再运行一次会话检查。",
+            f"5. 打开 {base}/actions ，选择 01 - WxReadNext → Run workflow，选择 {ref}，不勾选 verify_only，勾选 session_only，再运行一次会话检查。",
             "6. 确认会话检查和保存结果后，再按仓库当前调度配置运行；无需手动删除旧状态。",
         ]
     elif status != "success":

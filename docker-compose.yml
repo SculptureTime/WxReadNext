@@ -1,7 +1,7 @@
 services:
   wxread:
-    image: ghcr.io/sculpturetime/wxread_plus:latest
-    container_name: wxread_plus
+    image: ghcr.io/sculpturetime/wxreadnext:latest
+    container_name: wxreadnext
     restart: unless-stopped
 
     environment:
