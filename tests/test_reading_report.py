@@ -85,6 +85,23 @@ class ReportTest(unittest.TestCase):
             lines = report("key", "123")
         self.assertIn("最后阅读进度：查询失败", lines)
 
+    def test_distinct_time_fields_and_blank_chapter_title(self):
+        data = {
+            **BASE,
+            "/book/getprogress": {"book": {"progress": 0, "chapterUid": 1,
+                "readingTime": 11748, "recordReadingTime": 0, "summary": "位置摘要示例"}},
+            "/book/chapterinfo": {"chapters": [{"chapterUid": 1, "chapterIdx": 1, "title": ""},
+                                             {"chapterUid": 2, "chapterIdx": 2, "title": ""}]},
+        }
+        with patch("reading_report.query", side_effect=reader(data)):
+            lines = book_lines("key", "123", "指定统计书籍")
+        self.assertIn("最后阅读进度（官方）：0%", lines)
+        self.assertIn("该书接口阅读时长（官方）：3小时15分钟48秒", lines)
+        self.assertIn("该书 recordReadingTime（官方）：0小时0分钟0秒", lines)
+        self.assertIn("最后章节序号：1 / 2（目录条目数）", lines)
+        self.assertIn("最后章节：接口未返回章节标题", lines)
+        self.assertIn("阅读位置摘要：位置摘要示例", lines)
+
     def test_no_key_reports_skipped_without_guessing(self):
         lines = report("")
         self.assertTrue(all("未配置 WEREAD_API_KEY" in line for line in lines))

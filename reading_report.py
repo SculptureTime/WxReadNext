@@ -10,7 +10,7 @@ TZ = timezone(timedelta(hours=8))
 URL = "https://i.weread.qq.com/api/agent/gateway"
 # 同一本书在不同接口里可能出现的字段名，按优先级依次尝试
 PROGRESS_FIELDS = ("progress", "readingProgress", "percent", "readProgress")
-TIME_FIELDS = ("recordReadingTime", "readingTime", "totalReadTime")
+TIME_FIELDS = ("readingTime", "totalReadTime")
 CHAPTER_NAME_FIELDS = ("chapterName", "chapterTitle", "lastChapterTitle")
 FIRST_BOOK_LIMIT = 100
 
@@ -105,22 +105,29 @@ def book_lines(key, book_id, label):
     lines.append(f"本次统计书籍 ID：{book_id}")
 
     progress = {}
+    progress_failed = False
     try:
         progress = query(key, "/book/getprogress", bookId=book_id).get("book", {})
         if not isinstance(progress, dict):
             progress = {}
     except (ValueError, OSError):
+        progress_failed = True
         lines.append("最后阅读进度：查询失败")
 
     percent = _first_int(progress, PROGRESS_FIELDS)
     if percent is not None and 0 <= percent <= 100:
         lines.append(f"最后阅读进度（官方）：{percent}%")
-    elif progress:
+    elif not progress_failed:
         lines.append("最后阅读进度：接口未返回可解析的进度字段")
 
     seconds = _first_int(progress, TIME_FIELDS)
-    if seconds is not None:
-        lines.append("该书累计阅读时长（官方）：" + duration(seconds))
+    if seconds is not None and seconds >= 0:
+        lines.append("该书接口阅读时长（官方）：" + duration(seconds))
+    else:
+        lines.append("该书接口阅读时长（官方）：未获取")
+    recorded = _first_int(progress, ("recordReadingTime",))
+    if recorded is not None and recorded >= 0:
+        lines.append("该书 recordReadingTime（官方）：" + duration(recorded))
 
     chapter_title = _first_text(progress, CHAPTER_NAME_FIELDS)
     uid = progress.get("chapterUid", progress.get("chapterId"))
@@ -129,13 +136,19 @@ def book_lines(key, book_id, label):
             chapters = query(key, "/book/chapterinfo", bookId=book_id).get("chapters", [])
             chapter = next((c for c in chapters if isinstance(c, dict)
                             and str(c.get("chapterUid", c.get("chapterId"))) == str(uid)), {})
-            chapter_title = chapter.get("title") or chapter_title
+            chapter_title = _first_text(chapter, ("title",)) or chapter_title
+            index = _first_int(chapter, ("chapterIdx",))
+            if index is not None and isinstance(chapters, list):
+                lines.append(f"最后章节序号：{index} / {len(chapters)}（目录条目数）")
         except (ValueError, OSError):
             pass
     if chapter_title:
         lines.append("最后章节：" + chapter_title)
-    elif uid is not None:
+    else:
         lines.append("最后章节：接口未返回章节标题")
+    summary = _first_text(progress, ("summary",))
+    if summary:
+        lines.append("阅读位置摘要：" + summary)
     return lines
 
 
