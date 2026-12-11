@@ -153,8 +153,8 @@ Variables 中可选设置 SMTP_HOST 和 SMTP_PORT，默认 smtp.gmail.com / 465�
 ```yaml
 services:
   wxread:
-    image: ghcr.io/sculpturetime/wxread:latest
-    container_name: wxread
+    image: ghcr.io/sculpturetime/wxread_plus:latest
+    container_name: wxread_plus
     restart: unless-stopped
 
     environment:
@@ -216,7 +216,7 @@ docker-compose exec wxread python /app/main.py
 ```
 
 **Docker 说明：**
-- 镜像地址：`ghcr.io/sculpturetime/wxread:latest`（由仓库自带的 docker-publish 工作流构建）
+- 镜像地址：`ghcr.io/sculpturetime/wxread_plus:latest`（由仓库自带的 docker-publish 工作流构建）
 - 支持多架构：linux/amd64 和 linux/arm64
 - 推送代码到仓库会自动构建最新镜像
 
