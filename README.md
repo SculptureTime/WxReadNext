@@ -15,15 +15,16 @@
 
 ## GitHub Actions
 
-仓库的 Actions 页面包含三个工作流：
+仓库的 Actions 页面包含以下工作流：
 
 | 工作流 | 用途 |
 | --- | --- |
 | 01 - wxread_plus | 主任务及会话、邮件、配置检查 |
 | Notification regression | 离线单元测试与配置检查 |
 | Build and Push Docker Image | 构建并发布 Docker 镜像 |
+| Star History | 每日更新星标统计图 |
 
-主工作流文件为 `deploy.yml`。仓库内置 Cron 当前已关闭。
+主工作流文件为 `deploy.yml`。主任务内置 Cron 当前已关闭。
 
 ### 检查模式
 
@@ -88,4 +89,8 @@ python -m unittest discover -s tests -v
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=SculptureTime/wxread_plus&type=Date)](https://star-history.com/#SculptureTime/wxread_plus&Date)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/star-history/dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/star-history/light.svg">
+  <img alt="Star History" src="assets/star-history/light.svg" width="780">
+</picture>
