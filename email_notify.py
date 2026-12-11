@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo
 
 # 主程序结果状态，与脚本是否正常退出分开表述
 OUTCOMES = {
-    "reached": "平台已确认今日达标",
-    "partial": "平台确认未达标，可再次运行补足",
+    "reached": "平台已确认本次任务达标",
+    "partial": "平台确认本次任务未达标，可再次运行补足",
     "unverified": "未取得官方统计，时长未经平台确认",
     "already_reached": "运行前今日已达标，本次未阅读",
     "fixed_rounds": "按固定次数执行，未设目标时长",
@@ -87,7 +87,7 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
         except ValueError:
             pass
     if goal_minutes is not None:
-        body.append(f"今日目标阅读时长：{goal_minutes // 60}小时{goal_minutes % 60}分钟（本次任务按该目标执行）")
+        body.append(f"本次任务目标阅读时长：{goal_minutes // 60}小时{goal_minutes % 60}分钟（按该目标执行，不扣减今日已读）")
     if accepted_books:
         body.append("主程序已获成功响应的网页端书籍标识：" + ", ".join(accepted_books))
         if selected_book_id:

@@ -1,6 +1,5 @@
 # main.py 主逻辑：包括字段拼接、模拟请求
 import json
-import math
 import os
 import sys
 import time
@@ -59,7 +58,10 @@ REQUEST_TIMEOUT = (10, 30)
 SYNCKEY_REPAIR_LIMIT = 3
 SYNCKEY_REPAIR_DELAY = 5
 AUTH_ERROR_CODES = {-2012, -2013}
+# 仅保留给 --check-session 的只读观察使用，正常阅读流程不再定时续期
 COOKIE_RENEW_INTERVAL_SECONDS = 45 * 60
+# 读接口报错后的会话恢复次数上限，避免同一任务无限重试
+SESSION_RECOVERY_LIMIT = 3
 SESSION_PROBE_INTERVAL_SECONDS = 10 * 60
 SESSION_TEST_MAX_MINUTES = 240
 SESSION_PROBE_URL = "https://weread.qq.com/api/user/notebook"
@@ -168,36 +170,89 @@ def observe_cookie_response(response, source):
 
 
 def probe_readonly_session():
-    """One independent, read-only check; no renewal or reading retry."""
+    """One independent, read-only check; no renewal or reading retry.
+
+    返回 (结果, 说明, 响应)：结果为 accepted/rejected/unknown，
+    响应为 None 表示请求本身没有拿到回包，调用方据此决定是否采纳新密钥。
+    """
     try:
         response = requests.get(SESSION_PROBE_URL, headers=headers, cookies=dict(cookies),
                                 timeout=REQUEST_TIMEOUT, allow_redirects=False)
-        observe_cookie_response(response, "probe")
-        if response.status_code in (401, 403):
-            return "rejected", f"HTTP {response.status_code}"
-        if not 200 <= response.status_code < 300:
-            return "unknown", f"HTTP {response.status_code}"
-        try:
-            payload = response.json()
-        except ValueError:
-            return "unknown", "非JSON响应"
-        if isinstance(payload, dict):
-            code = payload.get("errCode", payload.get("errcode"))
-            if str(code) in {str(x) for x in AUTH_ERROR_CODES}:
-                return "rejected", f"错误码 {int(code)}"
-            if code in (None, 0, "0") and isinstance(payload.get("books"), list) and payload["books"]:
-                return "accepted", "返回非空个人笔记列表"
-            # An empty list can also be returned without authentication.
-            if code in (None, 0, "0") and payload.get("books") == []:
-                return "unknown", "空列表无法证明已登录"
-        return "unknown", "返回结构未确认"
     except requests.RequestException as exc:
-        return "unknown", type(exc).__name__
+        return "unknown", type(exc).__name__, None
+    observe_cookie_response(response, "probe")
+    if response.status_code in (401, 403):
+        return "rejected", f"HTTP {response.status_code}", response
+    if not 200 <= response.status_code < 300:
+        return "unknown", f"HTTP {response.status_code}", response
+    try:
+        payload = response.json()
+    except ValueError:
+        return "unknown", "非JSON响应", response
+    if isinstance(payload, dict):
+        code = payload.get("errCode", payload.get("errcode"))
+        if str(code) in {str(x) for x in AUTH_ERROR_CODES}:
+            return "rejected", f"错误码 {int(code)}", response
+        if code in (None, 0, "0") and isinstance(payload.get("books"), list) and payload["books"]:
+            return "accepted", "返回非空个人笔记列表", response
+        # An empty list can also be returned without authentication.
+        if code in (None, 0, "0") and payload.get("books") == []:
+            return "unknown", "空列表无法证明已登录", response
+    return "unknown", "返回结构未确认", response
 
 
-def stop_read_rejected(http_status, error_code=None):
+def adopt_readonly_key(response):
+    """采纳只读接口下发的新 wr_skey，返回 (是否采纳, 日志说明)
+
+    只读接口成功时可能顺带刷新登录 Cookie。这里只在响应确实带来新的
+    wr_skey 时才更新内存与本地状态，说明文本会记录密钥是否发生变化。
+    """
+    before = cookies.get('wr_skey')
+    before_print = cookie_fingerprint(before)
+    if response is None:
+        return False, "只读接口未取得响应"
+    if not getattr(response, "cookies", None):
+        return False, "只读接口未返回 Set-Cookie"
+    if not COOKIE_STATE.accept_renewal(response):
+        return False, "只读接口未返回可用的 wr_skey"
+    after = cookies.get('wr_skey')
+    if after == before:
+        return False, f"只读接口返回的 wr_skey 未变化（指纹 {before_print}）"
+    logging.info("只读接口下发新密钥：指纹 %s -> %s，已更新内存与本地状态。",
+                 before_print, cookie_fingerprint(after))
+    return True, f"只读接口刷新了 wr_skey，指纹 {before_print} -> {cookie_fingerprint(after)}"
+
+
+def recover_read_session(http_status, error_code):
+    """读接口明确报错后的会话恢复
+
+    顺序固定：先看只读接口是否下发了新的 wr_skey，有新值就直接用它重试；
+    只读接口返回旧值或失败时，才调用续期接口。返回 (恢复结果, 只读探测结果)：
+    new_key/renewed 表示已拿到新密钥，可立即重试读接口；rejected 表示
+    登录已被拒绝；failed 表示两条路都没拿到可用密钥。
+    """
+    result, detail, response = probe_readonly_session()
+    probe = (result, detail)
+    logging.warning("读接口报错（HTTP %s，错误码 %s）触发会话恢复：只读检查=%s（%s）",
+                    http_status, error_code, result, detail)
+    if result == "rejected":
+        return "rejected", probe
+    adopted, note = adopt_readonly_key(response)
+    logging.info("只读接口密钥检查：%s。", note)
+    if adopted:
+        return "new_key", probe
+    logging.info("只读接口未提供新密钥，改走续期接口。")
+    if refresh_cookie(strict=False):
+        return "renewed", probe
+    return "failed", probe
+
+
+def stop_read_rejected(http_status, error_code=None, probe=None):
     """Stop on explicit rejection; distinguish a read rejection from a session rejection."""
-    result, detail = probe_readonly_session()
+    if probe:
+        result, detail = probe[:2]
+    else:
+        result, detail = probe_readonly_session()[:2]
     label = {"accepted": "只读会话检查正常", "rejected": "只读会话检查也被拒绝",
              "unknown": "只读会话检查未确认"}[result]
     code = str(error_code) if str(error_code) in {str(x) for x in AUTH_ERROR_CODES} else "无"
@@ -265,7 +320,13 @@ def renew_session():
             before_value = cookies.get('wr_skey')
             before_expiry = COOKIE_STATE.expiries.get('wr_skey')
             before = cookie_fingerprint(before_value)
-            if COOKIE_STATE.accept_renewal(response):
+            accepted = COOKIE_STATE.accept_renewal(response)
+            if not accepted:
+                logging.warning("续期接口未下发可用 wr_skey（HTTP %s），wr_skey 未变化（指纹 %s）。",
+                                response.status_code, before)
+            elif cookies.get('wr_skey') == before_value:
+                logging.info("续期接口未轮换 wr_skey，仅刷新有效期；指纹保持 %s。", before)
+            if accepted:
                 DIAG['renewed'] += 1
                 rotated = before_value != cookies.get('wr_skey')
                 after_expiry = COOKIE_STATE.expiries.get('wr_skey')
@@ -432,25 +493,15 @@ def notify_start(selected_id, selection, target_seconds, planned_rounds, today_s
         logging.warning("任务开始通知发送失败，不影响阅读：%s", type(exc).__name__)
 
 
-def plan_rounds(target_seconds, today_seconds):
-    """按目标时长计算本次需要阅读的次数"""
+def plan_rounds(target_seconds):
+    """按本次任务目标时长计算需要阅读的次数，不再扣减今日已读时长"""
     if target_seconds <= 0:
         return READ_NUM
-    if today_seconds is None:
-        rounds = math.ceil(target_seconds / SECONDS_PER_ROUND)
-        logging.warning(
-            "未配置 WEREAD_API_KEY，无法核对今日已读时长，直接按目标 %s 执行 %d 次。",
-            format_duration(target_seconds),
-            rounds,
-        )
-        return min(rounds, MAX_READ_NUM)
     planned, remaining = plan_read_rounds(
-        today_seconds, target_seconds, SECONDS_PER_ROUND, MAX_READ_NUM
+        target_seconds, SECONDS_PER_ROUND, MAX_READ_NUM
     )
-    if planned == 0:
-        return 0
     logging.info(
-        "距目标还差 %s，本次计划阅读 %d 次（每次约 %d 秒）。",
+        "本次任务目标 %s，计划阅读 %d 次（每次约 %d 秒）。",
         format_duration(remaining),
         planned,
         SECONDS_PER_ROUND,
@@ -488,7 +539,8 @@ def read_once(payload, index, planned_rounds, last_time, refresh_print):
     DIAG["round"] = index
     observe_cookie_response(response, "read")
     if response.status_code in (401, 403):
-        stop_read_rejected(response.status_code)
+        # 不在这里终止，交给主流程统一进入会话恢复：只读接口新密钥 -> 续期接口
+        return this_time, response, {"errCode": response.status_code, "errMsg": "HTTP 拒绝"}
 
     try:
         res_data = response.json()
@@ -506,30 +558,17 @@ def main():
 
     COOKIE_STATE.load()
     reset_session_diagnostics()
-    logging.info("会话诊断：启动 %s", cookie_snapshot())
-
-    # renewal 失败不等于当前阅读会话已失效；启动时刷新失败也继续尝试阅读。
-    refresh_cookie(strict=False)
-    next_cookie_renewal = time.monotonic() + COOKIE_RENEW_INTERVAL_SECONDS
+    # 不在启动时续期：只有读接口明确报错后才申请新密钥，减少无谓的登录请求。
+    logging.info("启动会话：%s", cookie_snapshot())
 
     target_seconds = DAILY_TARGET_MINUTES * 60
+    # today_seconds 仅作为本次任务的统计基准，不参与阅读轮次计算
     today_seconds = None
-    if target_seconds > 0:
-        if WEREAD_API_KEY:
-            logging.info("查询今日阅读时长（目标 %s）...", format_duration(target_seconds))
-            today_seconds = acquire_today_seconds()
-    planned_rounds = plan_rounds(target_seconds, today_seconds)
-    if planned_rounds == 0:
-        message = (
-            f"今日阅读时长 {format_duration(today_seconds)} 已达到目标 "
-            f"{format_duration(target_seconds)}，跳过本次自动阅读。"
-        )
-        logging.info(message)
-        write_output("reading_outcome", "already_reached")
-        write_output("done_rounds", "0")
-        if PUSH_METHOD not in (None, ''):
-            push(message, PUSH_METHOD, is_success=True)
-        return
+    if target_seconds > 0 and WEREAD_API_KEY:
+        logging.info("查询今日阅读基准时长（本次目标 %s）...", format_duration(target_seconds))
+        today_seconds = acquire_today_seconds()
+    baseline_seconds = today_seconds or 0
+    planned_rounds = plan_rounds(target_seconds)
 
     # Explicit allowlist takes precedence over legacy selection.
     payload = dict(data)
@@ -557,17 +596,10 @@ def main():
     last_time = int(time.time()) - 30
     synckey_repair_attempts = 0
     read_fail_attempts = 0
+    session_recovery_attempts = 0
     logging.info("一共需要阅读 %d 次。", planned_rounds)
 
     while index <= planned_rounds:
-        # 使用单调时钟；续期与主请求串行，避免并发修改 Cookie。
-        if time.monotonic() >= next_cookie_renewal:
-            logging.info("运行中定时续期：已到达计划检查时间。")
-            refresh_cookie(strict=True)
-            next_cookie_renewal = advance_deadline(
-                next_cookie_renewal, time.monotonic(), COOKIE_RENEW_INTERVAL_SECONDS
-            )
-
         if not PIN_BOOK and not selected_id:
             payload['b'] = random.choice(book)
             payload['c'] = random.choice(chapter)
@@ -599,11 +631,14 @@ def main():
                     except ReadDataError as exc:
                         logging.warning("中途查询今日阅读时长失败：%s", exc)
                     else:
+                        added_seconds = max(0, checked_seconds - baseline_seconds)
                         logging.info(
-                            "中途校准：今日已读 %s。", format_duration(checked_seconds)
+                            "中途校准：今日已读 %s，本次任务新增 %s。",
+                            format_duration(checked_seconds),
+                            format_duration(added_seconds),
                         )
-                        if checked_seconds >= target_seconds:
-                            logging.info("今日阅读时长已达标，提前结束阅读。")
+                        if added_seconds >= target_seconds:
+                            logging.info("本次任务目标时长已达标，提前结束阅读。")
                             break
             else:
                 synckey_repair_attempts += 1
@@ -632,8 +667,20 @@ def main():
                 err_msg,
             )
 
-            if str(err_code) in {str(code) for code in AUTH_ERROR_CODES}:
-                stop_read_rejected(response.status_code, err_code)
+            # 只有读接口明确报错后才尝试恢复：先只读接口的新密钥，再退回续期接口。
+            probe = None
+            if session_recovery_attempts < SESSION_RECOVERY_LIMIT:
+                session_recovery_attempts += 1
+                state, probe = recover_read_session(response.status_code, err_code)
+                if state in ("new_key", "renewed"):
+                    logging.info("会话恢复成功（%s），使用新 wr_skey 重试 read。", state)
+                    continue
+                if state == "failed":
+                    logging.warning("只读接口与续期接口均未取得新密钥。")
+
+            if (str(err_code) in {str(code) for code in AUTH_ERROR_CODES}
+                    or response.status_code in (401, 403)):
+                stop_read_rejected(response.status_code, err_code, probe=probe)
 
             # Unknown failures are not evidence of expired credentials.
             read_fail_attempts += 1
@@ -654,10 +701,11 @@ def main():
     logging.info("阅读脚本已完成。")
 
     # 脚本正常退出不代表平台已记录时长，这里给出可区分的结果状态
-    reached = final_today is not None and final_today >= target_seconds > 0
+    added_total = None if final_today is None else max(0, final_today - baseline_seconds)
+    reached = added_total is not None and added_total >= target_seconds > 0
     if target_seconds <= 0:
         outcome = "fixed_rounds"
-    elif final_today is None:
+    elif added_total is None:
         outcome = "unverified"
     elif reached:
         outcome = "reached"
@@ -665,18 +713,17 @@ def main():
         outcome = "partial"
     write_output("reading_outcome", outcome)
     write_output("done_rounds", str(done_rounds))
-    if target_seconds > 0 and final_today is not None:
-        write_output("added_seconds", format_duration(max(0, final_today - (today_seconds or 0))))
+    if added_total is not None:
+        write_output("added_seconds", format_duration(added_total))
 
-    if target_seconds > 0 and final_today is not None:
-        added_seconds = max(0, final_today - (today_seconds or 0))
+    if target_seconds > 0 and added_total is not None:
         message = (
             f"微信读书自动阅读完成。\n"
-            f"本次阅读 {done_rounds} 次，本次任务窗口内账号累计增加约 {format_duration(added_seconds)}。\n"
-            f"今日累计 {format_duration(final_today)} / 目标 {format_duration(target_seconds)}。"
+            f"本次阅读 {done_rounds} 次，本次任务窗口内账号累计增加约 {format_duration(added_total)}。\n"
+            f"本次目标 {format_duration(target_seconds)}，今日累计 {format_duration(final_today)}。"
         )
         if not reached:
-            message += "\n今日仍未达标，可再次运行继续补足。"
+            message += "\n本次目标未达标，可再次运行继续补足。"
     elif target_seconds > 0:
         message = (
             f"微信读书自动阅读完成，共 {done_rounds} 次。\n"
@@ -702,7 +749,7 @@ def observe_session_for(minutes):
     while True:
         now = time.monotonic()
         if now >= next_probe or now >= end:
-            result, detail = probe_readonly_session()
+            result, detail, _ = probe_readonly_session()
             logging.info("会话观察：已运行 %.1f 分钟，状态=%s（%s）；%s",
                          (time.monotonic() - start) / 60, result, detail, renewal_summary())
             if result == "rejected":

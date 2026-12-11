@@ -159,9 +159,12 @@ def get_today_read_seconds(api_key, now=None):
     return parse_today_seconds(payload, now=now)
 
 
-def plan_read_rounds(today_seconds, target_seconds, seconds_per_round, max_rounds=0):
-    """按剩余时长计算本次需要阅读的次数，返回 (次数, 剩余秒数)"""
-    remaining = max(0, int(target_seconds) - int(today_seconds))
+def plan_read_rounds(target_seconds, seconds_per_round, max_rounds=0):
+    """按本次任务目标时长计算需要阅读的次数，返回 (次数, 目标秒数)
+
+    统计口径是本次任务要读多久，不再扣减今日已读时长。
+    """
+    remaining = max(0, int(target_seconds))
     if remaining <= 0:
         return 0, 0
 

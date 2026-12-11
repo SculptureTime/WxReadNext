@@ -11,13 +11,28 @@ CURL = ("curl 'https://weread.qq.com/web/book/read' "
         "-d '{\"b\":\"ce032b305a9bc1ce0b0dd2a\",\"c\":\"7f632b502707f6ffaa6bf2e\"}'")
 
 
+class FakeCookie:
+    """模拟 requests 的 Set-Cookie 项"""
+
+    def __init__(self, name, value, domain=".weread.qq.com", path="/", expires=None):
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.expires = expires
+
+    def is_expired(self):
+        return False
+
+
 class FakeResponse:
     """模拟 requests 响应，只保留主程序实际读取的属性"""
 
-    def __init__(self, payload=None, status=200):
+    def __init__(self, payload=None, status=200, cookies=None):
         self._payload = payload
         self.status_code = status
         self.ok = 200 <= status < 400
+        self.cookies = list(cookies or ())
 
     def json(self):
         if isinstance(self._payload, Exception):
@@ -88,17 +103,18 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(result.get("done_rounds"), "2")
         self.assertEqual(result.get("added_seconds"), "1 分钟")
 
-    def test_already_reached_skips_reading(self):
+    def test_today_total_does_not_reduce_task_target(self):
+        # 今日已读 600 秒不再扣减本次目标：目标 1 分钟仍然要读满 2 次
         main = self.load_main(READ_NUM="2", DAILY_TARGET_MINUTES="1", WEREAD_API_KEY="wrk-x")
-        with patch.object(main, "refresh_cookie", return_value=True), \
-                patch.object(main, "get_today_read_seconds", return_value=600), \
+        with patch.object(main, "get_today_read_seconds", side_effect=[600, 660]), \
                 patch.object(main.requests, "post", return_value=FakeResponse({"succ": 1, "synckey": "k"})) as post, \
                 patch.object(main.time, "sleep"):
             main.main()
         result = self.outputs()
-        self.assertEqual(result.get("reading_outcome"), "already_reached")
-        self.assertEqual(result.get("done_rounds"), "0")
-        self.assertEqual(post.call_count, 0)
+        self.assertEqual(result.get("reading_outcome"), "reached")
+        self.assertEqual(result.get("done_rounds"), "2")
+        self.assertEqual(result.get("added_seconds"), "1 分钟")
+        self.assertEqual(post.call_count, 2)
 
     def test_login_rejected_records_stage(self):
         main = self.load_main(READ_NUM="1")
@@ -112,21 +128,52 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(result.get("failure_stage"), "阅读接口登录校验")
         self.assertEqual(result.get("session_status"), "login_rejected")
 
-    def test_read_rejected_but_probe_accepted(self):
+    def test_read_rejected_recovers_with_probe_key(self):
+        # 读接口明确报错后，先用只读接口下发的新 wr_skey 重试，不调续期
         main = self.load_main(READ_NUM="1")
-        with patch.object(main, "refresh_cookie", return_value=True), \
-                patch.object(main.requests, "post", return_value=FakeResponse({"errCode": -2012})) as post, \
-                patch.object(main.requests, "get", return_value=FakeResponse({"books": [{"bookId": "123"}]})) as get, \
-                patch.object(main.COOKIE_STATE, "invalidate") as invalidate:
-            with self.assertRaises(RuntimeError):
-                main.main()
-        self.assertEqual(post.call_count, 1)
+        read_responses = [FakeResponse({"errCode": -2012}, status=401),
+                          FakeResponse({"succ": 1, "synckey": "k"})]
+        renew_calls = []
+
+        def fake_post(url, **kwargs):
+            if url == main.READ_URL:
+                return read_responses.pop(0)
+            renew_calls.append(url)
+            return FakeResponse({})
+
+        probe = FakeResponse({"books": [{"bookId": "123"}]},
+                             cookies=[FakeCookie("wr_skey", "probe-key")])
+        with patch.object(main.requests, "post", side_effect=fake_post), \
+                patch.object(main.requests, "get", return_value=probe) as get, \
+                patch.object(main.COOKIE_STATE, "invalidate") as invalidate, \
+                patch.object(main.time, "sleep"):
+            main.main()
+        self.assertEqual(renew_calls, [])
         self.assertEqual(get.call_count, 1)
         invalidate.assert_not_called()
-        result = self.outputs()
-        self.assertEqual(result.get("session_status"), "read_rejected")
-        self.assertIn("只读会话检查正常", result.get("error_summary", ""))
-        self.assertNotIn("abc123", result.get("error_summary", ""))
+        self.assertEqual(self.outputs().get("done_rounds"), "1")
+        self.assertEqual(main.cookies.get("wr_skey"), "probe-key")
+
+    def test_read_error_falls_back_to_renewal(self):
+        # 只读接口返回旧值或没有新密钥时，都要改走续期接口拿新值再继续
+        for probe_cookies in ([FakeCookie("wr_skey", "abc123")], []):
+            with self.subTest(probe_cookies=probe_cookies):
+                main = self.load_main(READ_NUM="1")
+                read_responses = [FakeResponse({"errCode": -5000}),
+                                  FakeResponse({"succ": 1, "synckey": "k"})]
+
+                def fake_post(url, **kwargs):
+                    if url == main.READ_URL:
+                        return read_responses.pop(0)
+                    return FakeResponse({}, cookies=[FakeCookie("wr_skey", "renewed-key")])
+
+                probe = FakeResponse({"books": [{"bookId": "1"}]}, cookies=probe_cookies)
+                with patch.object(main.requests, "post", side_effect=fake_post), \
+                        patch.object(main.requests, "get", return_value=probe), \
+                        patch.object(main.time, "sleep"):
+                    main.main()
+                self.assertEqual(self.outputs().get("done_rounds"), "1")
+                self.assertEqual(main.cookies.get("wr_skey"), "renewed-key")
 
     def test_probe_unexpected_response_is_unknown(self):
         main = self.load_main()
@@ -217,7 +264,7 @@ class MainFlowTest(unittest.TestCase):
             clock[0] += seconds
         with patch.object(main.time, "monotonic", side_effect=lambda: clock[0]), \
                 patch.object(main.time, "sleep", side_effect=sleep), \
-                patch.object(main, "probe_readonly_session", return_value=("accepted", "ok")) as probe, \
+                patch.object(main, "probe_readonly_session", return_value=("accepted", "ok", None)) as probe, \
                 patch.object(main, "refresh_cookie", return_value=True) as refresh, \
                 patch.object(main, "read_once") as read, \
                 patch.object(main, "get_today_read_seconds") as total:
@@ -230,7 +277,7 @@ class MainFlowTest(unittest.TestCase):
 
     def test_fixed_session_observation_stops_on_rejection(self):
         main = self.load_main()
-        with patch.object(main, "probe_readonly_session", return_value=("rejected", "401")), \
+        with patch.object(main, "probe_readonly_session", return_value=("rejected", "401", None)), \
                 patch.object(main, "refresh_cookie") as refresh, \
                 patch.object(main, "read_once") as read:
             with self.assertRaises(RuntimeError):

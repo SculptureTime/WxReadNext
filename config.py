@@ -22,9 +22,10 @@ def _env_int(name, default):
 
 # 阅读次数 默认40次/20分钟
 READ_NUM = int(os.getenv('READ_NUM') or 40)
-# 官方 Skill API Key（wrk- 开头），配置后按今日阅读时长判断是否继续阅读
+# 官方 Skill API Key（wrk- 开头），配置后用于查询统计基准与中途校准
 WEREAD_API_KEY = (os.getenv('WEREAD_API_KEY') or '').strip()
-# 今日目标阅读时长（分钟），0 表示不启用，仍按 READ_NUM 固定次数执行
+# 本次任务目标阅读时长（分钟），0 表示不启用，仍按 READ_NUM 固定次数执行
+# 启用后按该时长直接安排阅读轮次，不扣减今日已读时长
 DAILY_TARGET_MINUTES = max(0, _env_int('DAILY_TARGET_MINUTES', 0))
 # 固定只读抓包命令里的书：0=原来的随机书籍逻辑（默认），1=只读 curl 里的书
 PIN_BOOK = (os.getenv('PIN_BOOK') or '0').strip().lower() in ('1', 'true', 'yes', 'on')

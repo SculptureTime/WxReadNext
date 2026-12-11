@@ -40,7 +40,7 @@ class BookSelectionTest(unittest.TestCase):
 
 class ReportTest(unittest.TestCase):
     def test_today_seconds_uses_shared_parser(self):
-        now = datetime(2026, 12, 9, 10, 0, tzinfo=CHINA_TZ)
+        now = datetime.now(CHINA_TZ)
         stamp = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
         with patch("reading_report.query", side_effect=reader({"/readdata/detail": {"readTimes": {str(stamp): 1800}}})):
             line = today_seconds_line("key")
