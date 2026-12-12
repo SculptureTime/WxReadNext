@@ -240,6 +240,7 @@ def recover_read_session(http_status, error_code):
     adopted, note = adopt_readonly_key(response)
     logging.info("只读接口密钥检查：%s。", note)
     if adopted:
+        report_session_status("new_key")
         return "new_key", probe
     logging.info("只读接口未提供新密钥，改走续期接口。")
     if refresh_cookie(strict=False):
