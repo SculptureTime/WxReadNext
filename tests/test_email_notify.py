@@ -17,6 +17,13 @@ class EmailNotificationTest(unittest.TestCase):
         self.assertIn("https://github.com/example/wxread/actions/runs/123", body)
         self.assertNotIn("重新登录及恢复步骤", body)
 
+    def test_readonly_key_update(self):
+        subject, body = self.compose("success", "new_key", "success")
+        self.assertIn("任务成功", subject)
+        self.assertIn("Cookie：服务端返回新 wr_skey，已更新会话密钥；有效期是否延长未验证", body)
+        self.assertNotIn("未单独验证续期状态", body)
+        self.assertNotIn("重新登录及恢复步骤", body)
+
     def test_timing_and_statistics(self):
         subject, body = compose("success", "renewed", "success", "normal",
                                 "example/wxread", "123", "main",
