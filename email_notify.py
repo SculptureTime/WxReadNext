@@ -51,6 +51,7 @@ def compose(status, session, storage, mode, repo, run_id, ref, now=None, started
     subject = f"[微信读书] {title} - {now:%Y-%m-%d}"
     modes = {"verify": "配置验证", "session": "登录会话验证", "normal": "日常任务", "mail": "邮件测试", "reminder": "阅读提醒、登录检查与只读报告"}
     sessions = {"login_rejected": "服务端拒绝当前项目登录凭证", "read_rejected": "阅读接口拒绝，未证实整个会话失效", "renewed": "服务端返回了续期凭证",
+                "new_key": "服务端返回新 wr_skey，已更新会话密钥；有效期是否延长未验证",
                 "unconfirmed": "续期未确认（可能是网络或登录问题）"}
     statuses = {"success": "成功", "failure": "失败", "cancelled": "取消", "skipped": "未执行"}
     storages = {"success": "成功", "failure": "失败", "skipped": "未配置，已跳过", "cancelled": "未完成"}
