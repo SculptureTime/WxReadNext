@@ -58,7 +58,7 @@
 
 ## Docker
 
-镜像：`ghcr.io/sculpturetime/wxreadnext:latest`。
+镜像：`ghcr.io/nanaiocom/wxreadnext:latest`。
 
 更名后需先成功运行 Docker 构建工作流，才能使用新镜像地址。
 

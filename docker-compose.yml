@@ -1,6 +1,6 @@
 services:
   wxread:
-    image: ghcr.io/sculpturetime/wxreadnext:latest
+    image: ghcr.io/nanaiocom/wxreadnext:latest
     container_name: wxreadnext
     restart: unless-stopped
 
